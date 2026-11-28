@@ -612,10 +612,20 @@ where
         }
     }
 
-    // Deterministic ordering: lane order, then timeline_start_sec, then item_id.
+    // Deterministic character/subject-first priority so Location/Scene slots can never crowd out
+    // Characters, Vehicles/Props, or Outfits when > 9 pictures overlap a window; preserves lane
+    // order and timeline start within the same priority tier.
+    let priority_rank = |cand: &CandidateMember| -> u8 {
+        match cand.role {
+            H3ReferenceRole::Subject | H3ReferenceRole::Voice | H3ReferenceRole::Outfit => 0,
+            H3ReferenceRole::General | H3ReferenceRole::Motion | H3ReferenceRole::Camera => 1,
+            H3ReferenceRole::Scene | H3ReferenceRole::Sound => 2,
+        }
+    };
     active_candidates.sort_by(|a, b| {
-        a.lane_idx
-            .cmp(&b.lane_idx)
+        priority_rank(a)
+            .cmp(&priority_rank(b))
+            .then_with(|| a.lane_idx.cmp(&b.lane_idx))
             .then_with(|| {
                 a.item_start
                     .partial_cmp(&b.item_start)
@@ -880,6 +890,29 @@ where
                 }
                 verdict.detail = format!("Bound as {}.", verdict.assigned_tags.join(", "));
             }
+        }
+    }
+
+    // Advise against binding a full-bleed Location/Scene picture at `fully_preserved` because
+    // MiniMax H3 tends to hard-cut or drop hero subjects when a characterless scene photo swaps
+    // in across window boundaries.
+    for slot in &picture_slots {
+        let is_location_entity = slot
+            .entity_id
+            .as_deref()
+            .and_then(|eid| entity_by_id.get(eid).copied())
+            .is_some_and(|e| e.kind == H3EntityKind::Location);
+        if (slot.role == H3ReferenceRole::Scene || is_location_entity)
+            && slot.retention == H3RetentionLevel::FullyPreserved
+        {
+            advisories.push(H3CompileAdvisory {
+                severity: H3AdvisorySeverity::Warning,
+                code: "location_fully_preserved".into(),
+                message: format!(
+                    "{} ({}) is bound as a Location/Scene picture with retention `fully_preserved`, which can force hard cuts or drop hero subjects on continuous tracking shots. Switch its retention to `partially_preserved`, or rely on isolated white-backdrop subject/vehicle refs plus gradual prose transitions.",
+                    slot.label, slot.tag
+                ),
+            });
         }
     }
 
@@ -1364,5 +1397,187 @@ mod tests {
         .unwrap();
         assert_eq!(lane_id, "ref-lane-3");
         assert_eq!(lane_name, "R3");
+    }
+
+    #[test]
+    fn character_refs_prioritized_ahead_of_locations_under_nine_picture_cap() {
+        let mut assets = HashMap::new();
+        let mut entities = Vec::new();
+        let mut r1_items = Vec::new();
+        for i in 0..10 {
+            let a = sample_asset((b'a' + i as u8) as char, "image", false);
+            let eid = format!("ent-loc-{i}");
+            entities.push(H3ReferenceEntity {
+                id: eid.clone(),
+                handle: format!("Loc{i}"),
+                display_name: format!("Location {i}"),
+                kind: H3EntityKind::Location,
+                subject_description: "Scenic backdrop".into(),
+                retention_level: H3RetentionLevel::PartiallyPreserved,
+                default_visual_intent: H3VisualIntent::Context,
+                default_audio_intent: H3AudioIntent::IgnoreEmbedded,
+                members: vec![H3ReferenceMember {
+                    id: format!("mem-loc-{i}"),
+                    asset_id: a.id.clone(),
+                    label: format!("Loc {i}"),
+                    population: H3ReferencePopulation::Pictures,
+                    role: H3ReferenceRole::Scene,
+                    crop: None,
+                    source_start_sec: 0.0,
+                    source_end_sec: 0.0,
+                    use_embedded_audio: false,
+                    description_override: String::new(),
+                }],
+                created_at: String::new(),
+                updated_at: String::new(),
+            });
+            r1_items.push(H3StagedReferenceItem {
+                id: format!("item-loc-{i}"),
+                entity_id: Some(eid),
+                member_id: None,
+                asset_id: None,
+                label: format!("@Loc{i}"),
+                role_override: None,
+                retention_override: None,
+                description_override: String::new(),
+                timeline_start_sec: 0.0,
+                duration_sec: 5.0,
+                use_visual: true,
+                use_audio: false,
+                enabled: true,
+            });
+            assets.insert(a.id.clone(), a);
+        }
+        let hero_asset = sample_asset('z', "image", false);
+        entities.push(H3ReferenceEntity {
+            id: "ent-hero".into(),
+            handle: "Hero".into(),
+            display_name: "Hero".into(),
+            kind: H3EntityKind::Character,
+            subject_description: "Main rider on white studio sheet.".into(),
+            retention_level: H3RetentionLevel::FullyPreserved,
+            default_visual_intent: H3VisualIntent::Preserve,
+            default_audio_intent: H3AudioIntent::VoiceIdentity,
+            members: vec![H3ReferenceMember {
+                id: "mem-hero".into(),
+                asset_id: hero_asset.id.clone(),
+                label: "Hero".into(),
+                population: H3ReferencePopulation::Pictures,
+                role: H3ReferenceRole::Subject,
+                crop: None,
+                source_start_sec: 0.0,
+                source_end_sec: 0.0,
+                use_embedded_audio: false,
+                description_override: String::new(),
+            }],
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        assets.insert(hero_asset.id.clone(), hero_asset.clone());
+
+        let scene = H3Scene {
+            id: "scene-cap".into(),
+            name: "Cap Test".into(),
+            kind: H3SceneKind::Standard,
+            width: 768,
+            height: 448,
+            fps: 24,
+            duration_sec: 5.0,
+            window: H3WindowConfig {
+                in_sec: 0.0,
+                out_sec: 5.0,
+                ..Default::default()
+            },
+            generation: H3GenerationSettings::default(),
+            global_prompt: H3GlobalPrompt::default(),
+            prompt_sections: Vec::new(),
+            video_lanes: Vec::new(),
+            audio_lanes: Vec::new(),
+            driver_lanes: Vec::new(),
+            reference_lanes: vec![
+                H3ReferenceLane {
+                    id: "r1".into(),
+                    name: "R1".into(),
+                    muted: false,
+                    locked: false,
+                    items: r1_items,
+                },
+                H3ReferenceLane {
+                    id: "r2".into(),
+                    name: "R2".into(),
+                    muted: false,
+                    locked: false,
+                    items: vec![H3StagedReferenceItem {
+                        id: "item-hero".into(),
+                        entity_id: Some("ent-hero".into()),
+                        member_id: None,
+                        asset_id: None,
+                        label: "@Hero".into(),
+                        role_override: None,
+                        retention_override: None,
+                        description_override: String::new(),
+                        timeline_start_sec: 0.0,
+                        duration_sec: 5.0,
+                        use_visual: true,
+                        use_audio: false,
+                        enabled: true,
+                    }],
+                },
+            ],
+            guides: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let project = MovieProject {
+            schema_version: 9,
+            id: "proj-cap".into(),
+            prompt: String::new(),
+            title: "Cap".into(),
+            status: "ready".into(),
+            phase: "editing".into(),
+            detail: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            model: String::new(),
+            legacy_model_roles: Value::Null,
+            renderer: "MiniMax H3".into(),
+            settings: MovieSettings::default(),
+            references: Vec::new(),
+            plan: None,
+            sources: Vec::new(),
+            clips: Vec::new(),
+            edit: MovieEdit {
+                clips: Vec::new(),
+                export_title: "Cap".into(),
+                export_preset: "publish".into(),
+                normalize_audio: false,
+                target_lufs: -14.0,
+                markers: Vec::new(),
+            },
+            final_path: String::new(),
+            exports: Vec::new(),
+            error: String::new(),
+            producer_review_required: false,
+            producer_approved_at: String::new(),
+            story_markdown: String::new(),
+            story_revisions: Vec::new(),
+            entities,
+            scenes: Vec::new(),
+            active_scene_id: "scene-cap".into(),
+            render_jobs: Vec::new(),
+            legacy_producer_feedback: Vec::new(),
+            legacy_copilot_history: Vec::new(),
+        };
+        let geom = calculate_take_placement(&scene.window, 24).unwrap();
+        let (manifest, _, _, _) = resolve_window_references(
+            &project,
+            &scene,
+            scene.window.min_overlap_ratio,
+            &geom,
+            |aid| assets.get(aid).cloned().ok_or_else(|| StudioError::NotFound(aid.into())),
+        );
+        assert_eq!(manifest.pictures.len(), 9);
+        assert_eq!(manifest.pictures[0].asset_id, hero_asset.id);
+        assert_eq!(manifest.pictures[0].handle.as_deref(), Some("Hero"));
     }
 }

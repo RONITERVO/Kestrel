@@ -247,10 +247,17 @@ where
                         .as_deref(),
                     Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
                 );
-                let ss = if is_still {
+                let raw_ss = if is_still {
                     0.0
                 } else {
                     item.src_in + (s0 - item.start).max(0.0)
+                };
+                // Guard against 5-decimal rounding skipping the exact first target frame (e.g.
+                // 22/24 = 0.916666... rounding up past frame 22's PTS on bridged H3 takes).
+                let trim_ss = if !is_still && raw_ss > 0.002 {
+                    (raw_ss - 0.001).max(0.0)
+                } else {
+                    raw_ss.max(0.0)
                 };
                 let offset = (s0 - c_start).max(0.0);
 
@@ -261,7 +268,7 @@ where
                         "-framerate",
                         &fps.to_string(),
                         "-t",
-                        &format!("{dur:.5}"),
+                        &format!("{dur:.6}"),
                         "-i",
                     ])
                     .arg(&item.path);
@@ -272,7 +279,7 @@ where
                 input_idx += 1;
 
                 let mut vchain = format!(
-                    "[{idx}:v]trim=start={ss:.5}:duration={dur:.5},setpts=PTS-STARTPTS+{offset:.5}/TB,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1,fps={fps}"
+                    "[{idx}:v]trim=start={trim_ss:.6}:duration={dur:.6},setpts=PTS-STARTPTS+{offset:.6}/TB,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1,fps={fps}"
                 );
                 if item.opacity < 0.999 {
                     vchain.push_str(&format!(
