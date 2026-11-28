@@ -339,45 +339,8 @@ impl RuntimeManager {
         ));
         let api_key_file = create_api_key_file(&api_key)?;
         let context = settings.context_window.max(1);
-        let mut args = vec![
-            "--model".into(),
-            model.path.clone(),
-            "--alias".into(),
-            model.id.clone(),
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            port.to_string(),
-            "--api-key-file".into(),
-            api_key_file.to_string_lossy().into_owned(),
-            "--parallel".into(),
-            "1".into(),
-            "--ctx-size".into(),
-            context.to_string(),
-            "--threads".into(),
-            settings.threads.max(1).to_string(),
-            "--metrics".into(),
-            "--props".into(),
-            "--slots".into(),
-            "--jinja".into(),
-            "--cache-ram".into(),
-            "0".into(),
-            "--n-gpu-layers".into(),
-            "all".into(),
-            "--split-mode".into(),
-            "none".into(),
-            "--fit".into(),
-            "off".into(),
-            "--kv-offload".into(),
-            "--op-offload".into(),
-        ];
-        if let Some(projector) = &model.mmproj_path {
-            args.extend([
-                "--mmproj".into(),
-                projector.clone(),
-                "--mmproj-offload".into(),
-            ]);
-        }
+        let has_mtp = crate::model::has_mtp_layers(Path::new(&model.path));
+        let args = llama_launch_args(model, settings, port, &api_key_file, has_mtp);
         let visible_args = args.clone();
         let mut command = Command::new(&settings.engine_path);
         command
@@ -421,7 +384,7 @@ impl RuntimeManager {
             pid,
             context_window: context,
             launch_args: visible_args,
-            detail: "Loading one strict full-GPU llama.cpp runtime.".into(),
+            detail: "Loading one managed llama.cpp runtime with quantized KV cache.".into(),
             inference_busy: false,
         };
         Ok(PendingLaunch {
@@ -745,6 +708,69 @@ foreach($item in $all){
             .and_then(Result::ok)
             .is_some_and(|response| response.status().is_success())
     }
+}
+
+/// Build fixed `llama-server.exe` arguments with `q4_0` Flash Attention KV cache, automatic
+/// device fitting (`--fit on`), and `--spec-type draft-mtp` when the GGUF ships MTP tensors.
+fn llama_launch_args(
+    model: &ModelInfo,
+    settings: &ControlSettings,
+    port: u16,
+    api_key_file: &Path,
+    has_mtp: bool,
+) -> Vec<String> {
+    let context = settings.context_window.max(1);
+    let mut args = vec![
+        "--model".into(),
+        model.path.clone(),
+        "--alias".into(),
+        model.id.clone(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string(),
+        "--api-key-file".into(),
+        api_key_file.to_string_lossy().into_owned(),
+        "--parallel".into(),
+        "1".into(),
+        "--ctx-size".into(),
+        context.to_string(),
+        "--threads".into(),
+        settings.threads.max(1).to_string(),
+        "--metrics".into(),
+        "--props".into(),
+        "--slots".into(),
+        "--jinja".into(),
+        "--cache-ram".into(),
+        "0".into(),
+        "--split-mode".into(),
+        "none".into(),
+        "--flash-attn".into(),
+        "on".into(),
+        "--cache-type-k".into(),
+        "q4_0".into(),
+        "--cache-type-v".into(),
+        "q4_0".into(),
+        "--fit".into(),
+        "on".into(),
+        "--fit-target".into(),
+        "512".into(),
+        "--fit-ctx".into(),
+        context.to_string(),
+        "--kv-offload".into(),
+        "--op-offload".into(),
+    ];
+    if has_mtp {
+        args.extend(["--spec-type".into(), "draft-mtp".into()]);
+    }
+    if let Some(projector) = &model.mmproj_path {
+        args.extend([
+            "--mmproj".into(),
+            projector.clone(),
+            "--mmproj-offload".into(),
+        ]);
+    }
+    args
 }
 
 /// The context window the runtime process must have for this model. An engine that fixes its
@@ -1155,5 +1181,50 @@ mod tests {
             ["2", "3", "4"]
         );
         assert_eq!(manager.logs().await.len(), 5);
+    }
+
+    #[test]
+    fn llama_launch_args_uses_quantized_kv_fit_and_conditional_mtp() {
+        let model = ModelInfo {
+            id: "qwen-27b".into(),
+            name: "Qwen3.8-27B".into(),
+            path: "C:\\models\\qwen.gguf".into(),
+            source: "Custom".into(),
+            bytes: 1,
+            architecture: Some("qwen35".into()),
+            context_length: Some(262_144),
+            chat_template: true,
+            quantization: None,
+            mmproj_path: None,
+            supports_vision: false,
+            supports_audio: false,
+            recommendation: String::new(),
+            engine: ModelEngine::LlamaCpp,
+            fixed_context_window: None,
+        };
+        let settings = ControlSettings {
+            context_window: 65_536,
+            threads: 16,
+            ..ControlSettings::default()
+        };
+        let key_path = Path::new("C:\\temp\\key.txt");
+
+        let with_mtp = llama_launch_args(&model, &settings, 18080, key_path, true);
+        let pairs: Vec<(&str, &str)> = with_mtp
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert!(pairs.contains(&("--flash-attn", "on")));
+        assert!(pairs.contains(&("--cache-type-k", "q4_0")));
+        assert!(pairs.contains(&("--cache-type-v", "q4_0")));
+        assert!(pairs.contains(&("--fit", "on")));
+        assert!(pairs.contains(&("--fit-target", "512")));
+        assert!(pairs.contains(&("--fit-ctx", "65536")));
+        assert!(pairs.contains(&("--spec-type", "draft-mtp")));
+        assert!(!with_mtp.iter().any(|arg| arg == "--n-gpu-layers"));
+
+        let without_mtp = llama_launch_args(&model, &settings, 18080, key_path, false);
+        assert!(!without_mtp.iter().any(|arg| arg == "--spec-type"));
+        assert!(!without_mtp.iter().any(|arg| arg == "draft-mtp"));
     }
 }
