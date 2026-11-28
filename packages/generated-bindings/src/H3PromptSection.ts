@@ -2,4 +2,9 @@
 import type { H3SwapPromptFields } from "./H3SwapPromptFields.js";
 import type { H3VocalEvent } from "./H3VocalEvent.js";
 
-export type H3PromptSection = { id: string, label: string, timelineStartSec: number, durationSec: number, summaryBeat: string, detailedAction: string, cameraAndLighting: string, soundscapeOverride: string, musicOverride: string, vocalEvents: Array<H3VocalEvent>, swapFields?: H3SwapPromptFields, enabled: boolean, };
+export type H3PromptSection = { id: string, label: string, timelineStartSec: number, durationSec: number, summaryBeat: string, detailedAction: string, cameraAndLighting: string, soundscapeOverride: string, musicOverride: string, vocalEvents: Array<H3VocalEvent>, swapFields?: H3SwapPromptFields,
+/**
+ * Set true ONLY when an intentional camera/scene hard cut occurs at this beat's start.
+ * Continuous tracking beats leave this unset/false so bridged windows stay inside `[Shot 1] At 00:00.000`.
+ */
+hardCut?: boolean, enabled: boolean, };

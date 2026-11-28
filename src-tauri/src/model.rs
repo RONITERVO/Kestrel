@@ -435,25 +435,33 @@ fn quantization_name(value: u64) -> String {
     }
 }
 
-pub(crate) fn read_gguf_metadata(path: &Path) -> io::Result<HashMap<String, Value>> {
-    let mut reader = BufReader::new(File::open(path)?);
+fn read_gguf_header<R: Read>(reader: &mut R) -> io::Result<(u64, u64)> {
     let mut magic = [0; 4];
     reader.read_exact(&mut magic)?;
     if &magic != b"GGUF" {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not GGUF"));
     }
-    let version = read_u32(&mut reader)?;
+    let version = read_u32(reader)?;
     if !(2..=3).contains(&version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported GGUF",
         ));
     }
-    let _tensor_count = read_u64(&mut reader)?;
-    let count = read_u64(&mut reader)?;
-    if count > 100_000 {
+    let tensor_count = read_u64(reader)?;
+    if tensor_count > 100_000 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "tensor count"));
+    }
+    let kv_count = read_u64(reader)?;
+    if kv_count > 100_000 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "metadata count"));
     }
+    Ok((tensor_count, kv_count))
+}
+
+pub(crate) fn read_gguf_metadata(path: &Path) -> io::Result<HashMap<String, Value>> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let (_tensor_count, count) = read_gguf_header(&mut reader)?;
     let mut output = HashMap::new();
     for _ in 0..count {
         let key = read_string(&mut reader)?;
@@ -473,6 +481,60 @@ pub(crate) fn read_gguf_metadata(path: &Path) -> io::Result<HashMap<String, Valu
         }
     }
     Ok(output)
+}
+
+/// Returns `true` when `path` is a GGUF that both declares positive `*.nextn_predict_layers`
+/// metadata and ships at least one `.nextn.` tensor record. Checking only the metadata key is
+/// unsafe because non-MTP GGUFs can carry `nextn_predict_layers` without any draft tensors,
+/// causing `llama-server --spec-type draft-mtp` to fail loading.
+pub(crate) fn has_mtp_layers(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let Ok((tensor_count, kv_count)) = read_gguf_header(&mut reader) else {
+        return false;
+    };
+    let mut has_nextn_kv = false;
+    for _ in 0..kv_count {
+        let Ok(key) = read_string(&mut reader) else {
+            return false;
+        };
+        let Ok(kind) = read_u32(&mut reader) else {
+            return false;
+        };
+        let Ok(value) = read_value(&mut reader, kind, 0) else {
+            return false;
+        };
+        if key.ends_with(".nextn_predict_layers")
+            && (value.as_u64().is_some_and(|count| count > 0)
+                || value.as_i64().is_some_and(|count| count > 0))
+        {
+            has_nextn_kv = true;
+        }
+    }
+    if !has_nextn_kv {
+        return false;
+    }
+    for _ in 0..tensor_count {
+        let Ok(name) = read_string(&mut reader) else {
+            return false;
+        };
+        let Ok(n_dims) = read_u32(&mut reader) else {
+            return false;
+        };
+        if n_dims > 16 {
+            return false;
+        }
+        let skip = i64::from(n_dims) * 8 + 4 + 8;
+        if reader.seek_relative(skip).is_err() {
+            return false;
+        }
+        if name.contains(".nextn.") {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_value<R: Read>(reader: &mut R, kind: u32, depth: u8) -> io::Result<Value> {
@@ -640,6 +702,54 @@ mod tests {
         assert!(is_candidate(&shard));
         assert!(inspect(&shard).is_err());
         assert!(scan(&[directory.path().to_path_buf()]).is_empty());
+    }
+
+    #[test]
+    fn mtp_detection_requires_both_metadata_and_nextn_tensor() {
+        use std::io::Write as _;
+
+        fn write_test_gguf(path: &Path, nextn_layers: Option<u32>, tensor_names: &[&str]) {
+            let mut file = File::create(path).unwrap();
+            let kv_count = u64::from(nextn_layers.is_some());
+            file.write_all(b"GGUF").unwrap();
+            file.write_all(&3u32.to_le_bytes()).unwrap();
+            file.write_all(&(tensor_names.len() as u64).to_le_bytes())
+                .unwrap();
+            file.write_all(&kv_count.to_le_bytes()).unwrap();
+            if let Some(layers) = nextn_layers {
+                let key = "qwen35.nextn_predict_layers";
+                file.write_all(&(key.len() as u64).to_le_bytes()).unwrap();
+                file.write_all(key.as_bytes()).unwrap();
+                file.write_all(&4u32.to_le_bytes()).unwrap(); // u32
+                file.write_all(&layers.to_le_bytes()).unwrap();
+            }
+            for name in tensor_names {
+                file.write_all(&(name.len() as u64).to_le_bytes()).unwrap();
+                file.write_all(name.as_bytes()).unwrap();
+                file.write_all(&2u32.to_le_bytes()).unwrap(); // n_dims = 2
+                file.write_all(&16u64.to_le_bytes()).unwrap();
+                file.write_all(&16u64.to_le_bytes()).unwrap();
+                file.write_all(&0u32.to_le_bytes()).unwrap(); // ggml_type = F32
+                file.write_all(&0u64.to_le_bytes()).unwrap(); // offset
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let with_mtp = directory.path().join("with-mtp.gguf");
+        let meta_only = directory.path().join("meta-only.gguf");
+        let no_meta = directory.path().join("no-meta.gguf");
+
+        write_test_gguf(
+            &with_mtp,
+            Some(1),
+            &["blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"],
+        );
+        write_test_gguf(&meta_only, Some(1), &["blk.0.attn_q.weight"]);
+        write_test_gguf(&no_meta, None, &["blk.64.nextn.eh_proj.weight"]);
+
+        assert!(has_mtp_layers(&with_mtp));
+        assert!(!has_mtp_layers(&meta_only));
+        assert!(!has_mtp_layers(&no_meta));
     }
 
     #[test]

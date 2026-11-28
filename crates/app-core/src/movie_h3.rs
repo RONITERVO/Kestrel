@@ -884,8 +884,19 @@ pub struct H3PromptSection {
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "swap_fields")]
     #[ts(optional)]
     pub swap_fields: Option<H3SwapPromptFields>,
+    /// Set true ONLY when an intentional camera/scene hard cut occurs at this beat's start.
+    /// Continuous tracking beats leave this unset/false so bridged windows stay inside `[Shot 1] At 00:00.000`.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "hard_cut")]
+    #[ts(optional)]
+    pub hard_cut: Option<bool>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl H3PromptSection {
+    pub fn is_hard_cut(&self) -> bool {
+        self.hard_cut == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -1583,6 +1594,12 @@ pub struct H3StartGenerationRequest {
     /// placing each pass onto the timeline before the next pass refines it.
     #[serde(default, alias = "expand_quality_ladder")]
     pub expand_quality_ladder: bool,
+    /// When true and redoing an earlier/middle window, automatically appends all consecutive
+    /// downstream covered V1 spans (stopping at any `hardCut: true` beat) so downstream bridged
+    /// windows re-bridge cleanly against the updated lead-in frames in the same GPU session.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "cascade_downstream")]
+    #[ts(optional)]
+    pub cascade_downstream: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]

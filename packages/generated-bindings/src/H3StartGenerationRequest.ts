@@ -7,4 +7,10 @@ export type H3StartGenerationRequest = { projectId: string, windows: Array<H3Que
  * Pass 1 (`Draft02Mp`, `denoise = 1.0`) -> Pass 2 (`Detail1Mp`, `denoise = 0.75`) -> Pass 3 (`Upscale1080p`, `denoise = 0.40`),
  * placing each pass onto the timeline before the next pass refines it.
  */
-expandQualityLadder: boolean, };
+expandQualityLadder: boolean,
+/**
+ * When true and redoing an earlier/middle window, automatically appends all consecutive
+ * downstream covered V1 spans (stopping at any `hardCut: true` beat) so downstream bridged
+ * windows re-bridge cleanly against the updated lead-in frames in the same GPU session.
+ */
+cascadeDownstream?: boolean, };

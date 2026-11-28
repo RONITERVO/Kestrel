@@ -246,10 +246,25 @@ where
             && sc.video_clip_count > 0
             && project.exports.is_empty()
         {
-            next_actions.push(format!(
-                "All spans in '{}' are covered; inspect takes with inspect_movie_h3_take, optionally place a Music Studio / Soundtrack score on A2 via place_movie_h3_take (optional gain/fadeInSec/fadeOutSec), and export final MP4 via render_movie_edit.",
-                sc.name
-            ));
+            let completed_scene_jobs = project
+                .render_jobs
+                .iter()
+                .filter(|j| {
+                    j.scene_id == sc.id && j.status == kestrel_app_core::H3RenderJobStatus::Complete
+                })
+                .count();
+            let redo_budget = (sc.video_clip_count * 2).max(10);
+            if completed_scene_jobs >= redo_budget {
+                next_actions.push(format!(
+                    "REDO BUDGET REACHED ({completed_scene_jobs} takes rendered for {} clips in '{}'): STOP re-rendering windows and call render_movie_edit now to export the final MP4.",
+                    sc.video_clip_count, sc.name
+                ));
+            } else {
+                next_actions.push(format!(
+                    "All spans in '{}' are covered; inspect takes with inspect_movie_h3_take, optionally place a Music Studio / Soundtrack score on A2 via place_movie_h3_take (optional gain/fadeInSec/fadeOutSec), and export final MP4 via render_movie_edit.",
+                    sc.name
+                ));
+            }
         }
     }
     next_actions.truncate(4);
@@ -647,6 +662,149 @@ mod tests {
             serialized.len() < 4_096,
             "stress digest JSON must stay under 4 KB, got {} bytes",
             serialized.len()
+        );
+    }
+
+    #[test]
+    fn digest_emits_redo_budget_reached_when_takes_exceed_threshold() {
+        let env = H3EnvironmentSnapshot {
+            ready: true,
+            comfy_root: "/comfy".into(),
+            has_ref2va: true,
+            has_fl2va: true,
+            has_qwen3vl: true,
+            has_video_vae: true,
+            has_audio_vae: true,
+            has_taeh3_preview: true,
+            has_ref2v_turbo_lora: true,
+            has_fl2v_turbo_lora: true,
+            discovered_loras: Vec::new(),
+            detail: "Ready".into(),
+        };
+        let geom = crate::studio::h3_geometry::calculate_take_placement(
+            &H3WindowConfig::default(),
+            24,
+        )
+        .unwrap();
+        let scene = H3Scene {
+            id: "scene-budget".into(),
+            name: "Main".into(),
+            kind: H3SceneKind::Standard,
+            width: 768,
+            height: 448,
+            fps: 24,
+            duration_sec: 5.0,
+            window: H3WindowConfig::default(),
+            generation: H3GenerationSettings::default(),
+            global_prompt: H3GlobalPrompt::default(),
+            prompt_sections: Vec::new(),
+            video_lanes: vec![H3VideoLane {
+                id: "v1".into(),
+                name: "V1".into(),
+                muted: false,
+                solo: false,
+                locked: false,
+                clips: vec![H3VideoClip {
+                    id: "c1".into(),
+                    source_kind: kestrel_app_core::H3ClipSourceKind::Take,
+                    source_id: "job-1".into(),
+                    label: "Shot 1".into(),
+                    timeline_start_sec: 0.0,
+                    duration_sec: 5.0,
+                    source_in_sec: 0.0,
+                    source_duration_sec: 5.0,
+                    opacity: 1.0,
+                    audio_gain: 1.0,
+                    include_embedded_audio: true,
+                    enabled: true,
+                }],
+            }],
+            audio_lanes: Vec::new(),
+            driver_lanes: Vec::new(),
+            reference_lanes: Vec::new(),
+            guides: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let jobs: Vec<H3RenderQueueJob> = (0..10)
+            .map(|i| H3RenderQueueJob {
+                id: format!("job-{i}"),
+                project_id: "proj-budget".into(),
+                scene_id: "scene-budget".into(),
+                scene_name: "Main".into(),
+                label: format!("Take {i}"),
+                status: H3RenderJobStatus::Complete,
+                pass_preset: H3PassPreset::Draft02Mp,
+                task_mode: H3TaskMode::Standard,
+                placement_mode: H3TakePlacementMode::Trimmed,
+                width: 768,
+                height: 448,
+                steps: 10,
+                denoise: 1.0,
+                seed: i as u64 + 1,
+                compiled_prompt: String::new(),
+                resolved_model: "ref2va".into(),
+                geometry: geom.clone(),
+                output_clip_id: None,
+                take_media_path: String::new(),
+                take_sha256: String::new(),
+                color_drift: None,
+                quality: None,
+                error: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .collect();
+        let project = MovieProject {
+            schema_version: 9,
+            id: "proj-budget".into(),
+            prompt: "Test".into(),
+            title: "Budget".into(),
+            status: "complete".into(),
+            phase: "ready".into(),
+            detail: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            model: String::new(),
+            legacy_model_roles: Value::Null,
+            renderer: "MiniMax H3".into(),
+            settings: MovieSettings::default(),
+            references: Vec::new(),
+            plan: None,
+            sources: Vec::new(),
+            clips: Vec::new(),
+            edit: MovieEdit {
+                clips: Vec::new(),
+                export_title: "Budget".into(),
+                export_preset: "publish".into(),
+                normalize_audio: false,
+                target_lufs: -14.0,
+                markers: Vec::new(),
+            },
+            final_path: String::new(),
+            exports: Vec::new(),
+            error: String::new(),
+            producer_review_required: false,
+            producer_approved_at: String::new(),
+            story_markdown: "Story".into(),
+            story_revisions: Vec::new(),
+            entities: Vec::new(),
+            scenes: vec![scene],
+            active_scene_id: "scene-budget".into(),
+            render_jobs: jobs,
+            legacy_producer_feedback: Vec::new(),
+            legacy_copilot_history: Vec::new(),
+        };
+        let digest = build_production_digest(&project, 0, &env, false, |id| {
+            Err(StudioError::NotFound(id.into()))
+        });
+        assert!(
+            digest
+                .next_actions
+                .iter()
+                .any(|a| a.contains("REDO BUDGET REACHED")),
+            "expected REDO BUDGET REACHED in next_actions, got: {:?}",
+            digest.next_actions
         );
     }
 }

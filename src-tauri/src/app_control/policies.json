@@ -184,7 +184,7 @@
   ],
   "upsert_movie_h3_entity": [
     "write",
-    "Create or update a reusable @Handle entity (character, location, prop, outfit, voice, sound, other) with subjectDescription, retentionLevel (fullyPreserved, mostlyPreserved, looselyInspired), and cropped/trimmed pictures, videos, or standaloneAudios members. Mention @Handle in prompt sections to auto-bind <Subject N>, <Picture N>, <Video N>, <Audio N>, and (Sn) speaker codes."
+    "Create or update a reusable @Handle entity (character, location, prop, outfit, voice, sound, other) with subjectDescription, retentionLevel (fullyPreserved, partiallyPreserved, attributeTransfer, weakReference), and cropped/trimmed pictures, videos, or standaloneAudios members. Generate character/vehicle/creature/prop reference sheets on a plain solid white or uniform light-grey studio backdrop with ZERO background scenery (matching the camera angle, e.g. rear three-quarter for trailing shots). Avoid fullyPreserved on empty Location entities during continuous tracking shots (use partiallyPreserved). Mention @Handle in prompt sections to auto-bind <Subject N>, <Picture N>, <Video N>, <Audio N>, and (Sn) speaker codes."
   ],
   "delete_movie_h3_entity": [
     "write",
@@ -204,7 +204,7 @@
   ],
   "upsert_movie_h3_prompt_section": [
     "write",
-    "High-leverage timeline action: create or update a timed [Shot k] prompt section (summaryBeat, detailedAction with @Handle names, cameraAndLighting, soundscapeOverride, musicOverride, vocalEvents <d>[Language] ...</d>, or swapFields) and optional scene globalPrompt without resending the whole scene."
+    "High-leverage timeline action: create or update a timed beat (summaryBeat, detailedAction referencing every active @Handle in positive-only visual prose, cameraAndLighting describing gradual physical glide from the prior beat, soundscapeOverride, musicOverride, vocalEvents <d>[Language] ...</d>, optional hardCut:true ONLY for intentional scene cuts, or swapFields) and optional scene globalPrompt (include ONLY persistent whole-video subjects in globalPrompt; keep time-bounded guest/station characters inside their specific beats)."
   ],
   "capture_movie_h3_frame_guide": [
     "write",
@@ -216,7 +216,7 @@
   ],
   "start_movie_h3_generation": [
     "write",
-    "Render one or more H3 scene windows in ComfyUI after releasing the local LLM VRAM lease. Defaults to draft02Mp (768x448, expandQualityLadder=false) with automatic 10-step Turbo LoRA, cfg=1.0 (BasicGuider), shiftVideo=12.0, and shiftAudio=6.0; pass windows=[] (or omit generationOverride) to queue uncovered prompt sections in order with 23-frame (~0.96s) preContextSec continuity bridging. Do not set cfg>1.0 on draft02Mp/detail1Mp/upscale1080p presets (CFGGuider doubles render time). Only set expandQualityLadder=true (1MP -> 1080p) when slow high-resolution upscaling is explicitly requested."
+    "Render one or more H3 scene windows in ComfyUI after releasing the local LLM VRAM lease. Defaults to draft02Mp (768x448, expandQualityLadder=false) with automatic 10-step Turbo LoRA, cfg=1.0 (BasicGuider), shiftVideo=12.0, and shiftAudio=6.0; pass windows=[] (or omit generationOverride) to queue uncovered prompt sections in order with exact 22-frame (~0.917s, 7 video latents) seamless continuity bridging inside one unbroken [Shot 1] At 00:00.000 (skipped automatically on beats with hardCut:true). When redoing an earlier or middle window, pass cascadeDownstream=true to re-bridge consecutive downstream V1 spans in the same GPU session. Do not set cfg>1.0 on draft02Mp/detail1Mp/upscale1080p presets (CFGGuider doubles render time). Only set expandQualityLadder=true (1MP -> 1080p) when slow high-resolution upscaling is explicitly requested."
   ],
   "place_movie_h3_take": [
     "write",

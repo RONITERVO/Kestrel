@@ -432,29 +432,33 @@ where
         fade_out: f64,
     }
     let mut audio_slices: Vec<AudioSlice> = Vec::new();
-    let any_aud_solo = scene.audio_lanes.iter().any(|l| l.solo && !l.muted);
-    for lane in &scene.audio_lanes {
-        if lane.muted || (any_aud_solo && !lane.solo) {
-            continue;
-        }
-        for clip in &lane.clips {
-            if !clip.enabled || clip.gain <= 0.001 {
+    // Isolate dedicated audio lanes (e.g. A2 Score) during Standard V1 generation so music beds
+    // do not contaminate V1's pre-context audio latent or double-play on export.
+    if task_mode != H3TaskMode::Standard {
+        let any_aud_solo = scene.audio_lanes.iter().any(|l| l.solo && !l.muted);
+        for lane in &scene.audio_lanes {
+            if lane.muted || (any_aud_solo && !lane.solo) {
                 continue;
             }
-            if clip.timeline_start_sec + clip.duration_sec > win_start + 1e-4
-                && clip.timeline_start_sec < win_end - 1e-4
-            {
-                let (path, has_aud) = resolve_clip_path(clip.source_kind, &clip.source_id)?;
-                if has_aud {
-                    audio_slices.push(AudioSlice {
-                        path,
-                        timeline_start: clip.timeline_start_sec,
-                        duration: clip.duration_sec,
-                        source_in: clip.source_in_sec,
-                        gain: clip.gain.clamp(0.0, 4.0),
-                        fade_in: clip.fade_in_sec.max(0.0),
-                        fade_out: clip.fade_out_sec.max(0.0),
-                    });
+            for clip in &lane.clips {
+                if !clip.enabled || clip.gain <= 0.001 {
+                    continue;
+                }
+                if clip.timeline_start_sec + clip.duration_sec > win_start + 1e-4
+                    && clip.timeline_start_sec < win_end - 1e-4
+                {
+                    let (path, has_aud) = resolve_clip_path(clip.source_kind, &clip.source_id)?;
+                    if has_aud {
+                        audio_slices.push(AudioSlice {
+                            path,
+                            timeline_start: clip.timeline_start_sec,
+                            duration: clip.duration_sec,
+                            source_in: clip.source_in_sec,
+                            gain: clip.gain.clamp(0.0, 4.0),
+                            fade_in: clip.fade_in_sec.max(0.0),
+                            fade_out: clip.fade_out_sec.max(0.0),
+                        });
+                    }
                 }
             }
         }
@@ -516,10 +520,16 @@ where
                     .as_deref(),
                 Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
             );
-            let src_ss = if is_still {
+            let raw_src_ss = if is_still {
                 0.0
             } else {
                 slice.source_in + (clip_start - slice.timeline_start).max(0.0)
+            };
+            // -1ms guard so 5/6-decimal rounding never skips frame 22 (`22/24 = 0.916666...`)
+            let src_ss = if !is_still && raw_src_ss > 0.002 {
+                (raw_src_ss - 0.001).max(0.0)
+            } else {
+                raw_src_ss.max(0.0)
             };
             let dst_offset = (clip_start - win_start).max(0.0);
 
@@ -530,7 +540,7 @@ where
                     "-framerate",
                     &H3_FPS.to_string(),
                     "-t",
-                    &format!("{seg_dur:.5}"),
+                    &format!("{seg_dur:.6}"),
                     "-i",
                 ])
                 .arg(&slice.path);
@@ -538,7 +548,7 @@ where
                 cmd.arg("-i").arg(&slice.path);
             }
             let mut chain = format!(
-                "[{idx}:v]trim=start={src_ss:.5}:duration={seg_dur:.5},setpts=PTS-STARTPTS+{dst_offset:.5}/TB,scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,fps={H3_FPS}"
+                "[{idx}:v]trim=start={src_ss:.6}:duration={seg_dur:.6},setpts=PTS-STARTPTS+{dst_offset:.6}/TB,scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,fps={H3_FPS}"
             );
             let hold_after_sec = (win_end - clip_end).max(0.0);
             if hold_after_sec > 1e-3 && slice.opacity >= 0.999 {

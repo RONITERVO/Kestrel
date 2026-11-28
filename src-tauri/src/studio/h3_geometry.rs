@@ -11,6 +11,15 @@ pub const H3_FRAME_STEP: u32 = 17;
 pub const H3_FRAME_OFFSET: u32 = 5;
 pub const H3_MIN_FRAMES: u32 = 5;
 pub const H3_MAX_FRAMES: u32 = 362; // 17 * 21 + 5 = 362 frames (~15.08s @ 24 fps)
+/// Exact Sonder/ComfyUI 22-frame (`0.916667s`) pre-context bridge = exact 7 video latents on
+/// ComfyUI's repeating `FRAME_PER_TOKEN = (1, 4, 4, 4, 4)` schedule (zero frozen/bleeding tail frames).
+pub const H3_BRIDGE_PRE_FRAMES: u32 = 22;
+pub const H3_BRIDGE_PRE_SEC: f64 = (H3_BRIDGE_PRE_FRAMES as f64) / (H3_FPS as f64);
+/// Exact shorter fallback pre-context bridge = 9 frames (`0.375s` = exact 3 video latents `[0,1,5,9]`).
+pub const H3_BRIDGE_SHORT_FRAMES: u32 = 9;
+pub const H3_BRIDGE_SHORT_SEC: f64 = (H3_BRIDGE_SHORT_FRAMES as f64) / (H3_FPS as f64);
+pub const H3_AUDIO_SAMPLE_RATE: u32 = 32_000;
+pub const H3_AUDIO_HOP_SAMPLES: u32 = 800;
 pub const TAKE_PLACEMENT_POLICY: &str = "authored_v1";
 
 const DRAFT_TARGET_AREA: f64 = (768 * 448) as f64;
@@ -29,8 +38,9 @@ pub fn align_h3_frames(frames: u32) -> u32 {
 }
 
 /// Number of temporal tokens `T_video` in H3's `[1, 24, T_video, H/16, W/16]` video latent.
-/// Each 17-frame group encodes into 5 latent frames with receptive widths `[1, 4, 4, 4, 4]`,
-/// after the initial 5-frame header (`[1, 4]`, 2 tokens).
+/// Matches ComfyUI's `comfy/ldm/minimax/model.py` (`FRAME_PER_TOKEN = (1, 4, 4, 4, 4)` repeating
+/// from token 0: each 17-frame group encodes into 5 tokens `[1, 4, 4, 4, 4]`, plus the trailing
+/// 5-frame block `[1, 4]` -> 2 tokens).
 pub fn h3_video_latent_t(frame_count: u32) -> u32 {
     let aligned = align_h3_frames(frame_count);
     if aligned <= H3_MIN_FRAMES {
@@ -41,22 +51,20 @@ pub fn h3_video_latent_t(frame_count: u32) -> u32 {
 }
 
 /// Returns the `T_video + 1` pixel-frame boundary edges for each video latent token `0..T_video`.
-/// Token `i` covers pixel frames `[edges[i], edges[i + 1])`.
+/// Token `i` covers pixel frames `[edges[i], edges[i + 1])` following ComfyUI's exact repeating
+/// `FRAME_PER_TOKEN = (1, 4, 4, 4, 4)` schedule from `i = 0`:
+/// e.g. for 39 frames: `[0, 1, 5, 9, 13, 17, 18, 22, 26, 30, 34, 35, 39]` (`edges[7] == 22`).
 pub fn h3_video_token_edges(frame_count: u32) -> Vec<u32> {
+    const FRAME_PER_TOKEN: [u32; 5] = [1, 4, 4, 4, 4];
     let aligned = align_h3_frames(frame_count);
     let t_video = h3_video_latent_t(aligned) as usize;
     let mut edges = Vec::with_capacity(t_video + 1);
     edges.push(0);
-    // Initial 5 frames -> [0..1), [1..5)
-    edges.push(1);
-    edges.push(5);
-    let groups = (aligned - H3_MIN_FRAMES) / H3_FRAME_STEP;
-    let mut cursor = 5_u32;
-    for _ in 0..groups {
-        for width in [1_u32, 4, 4, 4, 4] {
-            cursor += width;
-            edges.push(cursor);
-        }
+    let mut cursor = 0_u32;
+    for tok in 0..t_video {
+        let width = FRAME_PER_TOKEN[tok % FRAME_PER_TOKEN.len()];
+        cursor = (cursor + width).min(aligned);
+        edges.push(cursor);
     }
     debug_assert_eq!(edges.len(), t_video + 1);
     debug_assert_eq!(edges.last().copied(), Some(aligned));
@@ -94,15 +102,18 @@ pub fn resolve_h3_video_mask_span(
     }
 }
 
-/// Number of temporal tokens `T_audio` in H3's `[1, 32, 2, T_audio]` stereo audio latent (`40 Hz`).
+/// Number of temporal tokens `T_audio` in H3's `[1, 32, 2, T_audio]` stereo audio latent.
+/// Matches ComfyUI's `comfy/ldm/minimax/audio_vae.py` exact `32,000 Hz / 800-sample` grid:
+/// `samples = floor(aligned_frames * 32000 / 24)`, `T_audio = ceil(samples / 800)`.
 pub fn h3_audio_latent_t(frame_count: u32) -> u32 {
-    let aligned = align_h3_frames(frame_count);
-    (((aligned as f64) / (H3_FPS as f64)) * 40.0)
-        .round()
-        .max(1.0) as u32
+    let aligned = align_h3_frames(frame_count) as u64;
+    let samples = (aligned * H3_AUDIO_SAMPLE_RATE as u64) / (H3_FPS as u64);
+    let tokens = samples.div_ceil(H3_AUDIO_HOP_SAMPLES as u64);
+    (tokens as u32).max(1)
 }
 
-/// Maps pixel frame span `[mask_start_frame, mask_end_frame)` onto `40 Hz` audio latent tokens.
+/// Maps pixel frame span `[mask_start_frame, mask_end_frame)` onto ComfyUI's exact
+/// `32,000 Hz / 800-sample` (`40 Hz`) audio latent token grid.
 pub fn resolve_h3_audio_mask_span(
     frame_count: u32,
     mask_start_frame: u32,
@@ -113,13 +124,15 @@ pub fn resolve_h3_audio_mask_span(
     if mask_end_frame <= mask_start_frame {
         return (0, 0);
     }
-    let start_sec = (mask_start_frame as f64) / (H3_FPS as f64);
-    let end_sec = (mask_end_frame.min(aligned) as f64) / (H3_FPS as f64);
-    let lo = (start_sec * 40.0).floor().max(0.0) as u32;
+    let start_samples =
+        (mask_start_frame.min(aligned) as u64 * H3_AUDIO_SAMPLE_RATE as u64) / (H3_FPS as u64);
+    let end_samples =
+        (mask_end_frame.min(aligned) as u64 * H3_AUDIO_SAMPLE_RATE as u64) / (H3_FPS as u64);
+    let lo = (start_samples / H3_AUDIO_HOP_SAMPLES as u64) as u32;
     let hi = if mask_end_frame >= aligned {
         t_audio
     } else {
-        (end_sec * 40.0).ceil().max(0.0) as u32
+        end_samples.div_ceil(H3_AUDIO_HOP_SAMPLES as u64) as u32
     };
     let lo = lo.min(t_audio);
     let hi = hi.clamp(lo, t_audio);
@@ -426,15 +439,27 @@ mod tests {
     #[test]
     fn h3_video_latent_edges_and_mask_snapping_match_minimax_vae() {
         // 39 frames = 17*2 + 5 -> 2 + 2*5 = 12 latent tokens
+        // ComfyUI comfy/ldm/minimax/model.py FRAME_PER_TOKEN = (1, 4, 4, 4, 4) repeating from k=0:
         assert_eq!(h3_video_latent_t(39), 12);
         let edges = h3_video_token_edges(39);
-        assert_eq!(edges, vec![0, 1, 5, 6, 10, 14, 18, 22, 23, 27, 31, 35, 39]);
+        assert_eq!(edges, vec![0, 1, 5, 9, 13, 17, 18, 22, 26, 30, 34, 35, 39]);
 
-        // Pre-context of 12 frames -> mask starts at frame 12 (inside token 4: [10..14))
-        // Post-context after frame 30 (inside token 9: [27..31))
+        // Exact Sonder 22-frame bridge lands cleanly on latent boundary 7 (`edges[7] == 22`),
+        // locking tokens 0..7 ([0..22)) and generating from token 7 ([22..39)) with zero bleed!
+        let (b_lo, b_hi) = resolve_h3_video_mask_span(39, H3_BRIDGE_PRE_FRAMES, 39);
+        assert_eq!((b_lo, b_hi), (7, 12));
+
+        // Pre-context of 12 frames -> mask starts at frame 12 (inside token 3: [9..13))
+        // Post-context after frame 30 (exact edge of token 8: [26..30))
         let (lo, hi) = resolve_h3_video_mask_span(39, 12, 30);
-        assert_eq!(lo, 4);
-        assert_eq!(hi, 10);
+        assert_eq!(lo, 3);
+        assert_eq!(hi, 9);
+
+        // Exact 32 kHz / 800-sample audio grid verification:
+        // 158 frames -> floor(158 * 32000 / 24) = 210666 samples -> ceil(210666 / 800) = 264 tokens
+        assert_eq!(h3_audio_latent_t(158), 264);
+        // 22 frames -> floor(22 * 32000 / 24) = 29333 samples -> floor(29333 / 800) = 36 tokens
+        assert_eq!(resolve_h3_audio_mask_span(158, 22, 158), (36, 264));
     }
 
     #[test]

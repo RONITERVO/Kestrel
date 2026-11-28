@@ -2,7 +2,10 @@
 //! `@Handle` -> `<Subject N>` / `<Picture N>` expansion, Guide resolution, and 3-pass LoRA selection.
 
 use super::{
-    h3_geometry::{adapt_pass_canvas, calculate_take_placement, H3_MIN_FRAMES},
+    h3_geometry::{
+        adapt_pass_canvas, calculate_take_placement, H3_BRIDGE_PRE_FRAMES, H3_BRIDGE_PRE_SEC,
+        H3_BRIDGE_SHORT_SEC, H3_MIN_FRAMES,
+    },
     h3_references::{extract_handles, normalize_handle, resolve_window_references},
     MovieProject, MovieReferenceAsset, StudioError,
 };
@@ -107,18 +110,29 @@ pub fn scene_has_video_in_span(scene: &H3Scene, start_sec: f64, end_sec: f64) ->
     on_video || on_driver
 }
 
-pub fn scene_has_audio_in_span(scene: &H3Scene, start_sec: f64, end_sec: f64) -> bool {
-    let any_audio_solo = scene.audio_lanes.iter().any(|l| l.solo && !l.muted);
-    let on_audio = scene.audio_lanes.iter().any(|lane| {
-        if lane.muted || (any_audio_solo && !lane.solo) {
-            return false;
-        }
-        lane.clips.iter().any(|clip| {
-            clip.enabled
-                && clip.timeline_start_sec + clip.duration_sec > start_sec + 1e-4
-                && clip.timeline_start_sec < end_sec - 1e-4
+pub fn scene_has_audio_in_span_for_mode(
+    scene: &H3Scene,
+    start_sec: f64,
+    end_sec: f64,
+    task_mode: H3TaskMode,
+) -> bool {
+    // Isolate dedicated audio lanes (e.g. A2 Score) during Standard V1 generation so music
+    // beds never leak into V1 pre-context audio latents or double-play on export.
+    let on_audio = if task_mode == H3TaskMode::Standard {
+        false
+    } else {
+        let any_audio_solo = scene.audio_lanes.iter().any(|l| l.solo && !l.muted);
+        scene.audio_lanes.iter().any(|lane| {
+            if lane.muted || (any_audio_solo && !lane.solo) {
+                return false;
+            }
+            lane.clips.iter().any(|clip| {
+                clip.enabled
+                    && clip.timeline_start_sec + clip.duration_sec > start_sec + 1e-4
+                    && clip.timeline_start_sec < end_sec - 1e-4
+            })
         })
-    });
+    };
     let any_video_solo = scene.video_lanes.iter().any(|l| l.solo && !l.muted);
     let on_video_audio = scene.video_lanes.iter().any(|lane| {
         if lane.muted || (any_video_solo && !lane.solo) {
@@ -155,9 +169,15 @@ where
 
     // When a continuation window (in_sec >= 0.5) follows an already-placed V1 clip or an adjacent
     // earlier prompt section and the caller omitted pre_context_sec (0.0), automatically bridge
-    // 23 frames (~0.958s, exact H3 Video VAE latent token 8 edge) so multi-window continuous takes
-    // stay visually and acoustically seamless.
+    // 22 frames (~0.917s, exact ComfyUI H3 Video VAE latent token 7 edge) so multi-window
+    // continuous takes stay visually and acoustically seamless. Skip bridging if the beat starting
+    // at `in_sec` explicitly marks `hard_cut: true`.
     let mut eff_window = raw_window.clone();
+    let starts_with_hard_cut = scene.prompt_sections.iter().any(|ps| {
+        ps.enabled
+            && ps.is_hard_cut()
+            && (ps.timeline_start_sec - eff_window.in_sec).abs() < 0.25
+    });
     let has_preceding_v1_video =
         scene_has_video_in_span(scene, (eff_window.in_sec - 0.5).max(0.0), eff_window.in_sec);
     let has_preceding_prompt_section = scene.prompt_sections.iter().any(|ps| {
@@ -168,6 +188,7 @@ where
     let mut auto_pre_context_from_prompt_only = false;
     if eff_window.in_sec >= 0.5
         && eff_window.pre_context_sec == 0.0
+        && !starts_with_hard_cut
         && gen.task_mode == H3TaskMode::Standard
         && scene.kind != H3SceneKind::Soundtrack
         && !scene
@@ -178,7 +199,7 @@ where
     {
         let sel_dur = (eff_window.out_sec - eff_window.in_sec).max(0.2);
         if sel_dur + 1.0 <= 14.8 {
-            let target_pre = (23.0_f64 / 24.0_f64).min(eff_window.in_sec);
+            let target_pre = H3_BRIDGE_PRE_SEC.min(eff_window.in_sec);
             if !has_preceding_v1_video
                 || scene_has_video_in_span(
                     scene,
@@ -188,7 +209,7 @@ where
             {
                 eff_window.pre_context_sec = target_pre;
             } else {
-                eff_window.pre_context_sec = (10.0_f64 / 24.0_f64).min(eff_window.in_sec);
+                eff_window.pre_context_sec = H3_BRIDGE_SHORT_SEC.min(eff_window.in_sec);
             }
             if !has_preceding_v1_video {
                 auto_pre_context_from_prompt_only = true;
@@ -265,8 +286,12 @@ where
 
     let has_source_video =
         scene_has_video_in_span(scene, geometry.render_start_sec, geometry.render_end_sec);
-    let has_source_audio =
-        scene_has_audio_in_span(scene, geometry.render_start_sec, geometry.render_end_sec);
+    let has_source_audio = scene_has_audio_in_span_for_mode(
+        scene,
+        geometry.render_start_sec,
+        geometry.render_end_sec,
+        gen.task_mode,
+    );
 
     // Resolve steps, denoise, and LoRA chain for Sonder's 3-pass quality ladder or Custom.
     let swap_default_denoise = match gen.task_mode {
@@ -428,7 +453,7 @@ where
                 severity: H3AdvisorySeverity::Info,
                 code: "auto_pre_context_armed".into(),
                 message: format!(
-                    "Automatic {:.2}s (23-frame) pre-context bridge is armed for continuity; render the preceding window first so V1 supplies the frozen lead-in frames.",
+                    "Automatic {:.2}s ({H3_BRIDGE_PRE_FRAMES}-frame) pre-context bridge is armed for continuity; render the preceding window first so V1 supplies the frozen lead-in frames.",
                     window.pre_context_sec
                 ),
             });
@@ -652,6 +677,28 @@ where
         }
     };
 
+    // Warn if globalPrompt mentions a time-bounded @Handle staged only outside this window
+    // (globalPrompt compiles into every window and can leak guest/station characters into earlier shots).
+    let mut warned_global_elsewhere = std::collections::HashSet::new();
+    for raw_global in [
+        scene.global_prompt.summary_lead.as_str(),
+        scene.global_prompt.detailed_lead.as_str(),
+    ] {
+        for handle in extract_handles(raw_global) {
+            let lower = handle.to_ascii_lowercase();
+            if staged_elsewhere_handles.contains(&lower) && warned_global_elsewhere.insert(lower) {
+                advisories.push(H3CompileAdvisory {
+                    severity: H3AdvisorySeverity::Warning,
+                    code: "out_of_window_global_handle".into(),
+                    message: format!(
+                        "@{handle} is mentioned in globalPrompt (which compiles into every window) even though it is only staged outside [{:.2}s..{:.2}s]. Put only persistent whole-video subjects in globalPrompt and mention time-bounded guest/station characters only inside their specific promptSections.",
+                        geometry.selection_in_sec, geometry.selection_out_sec
+                    ),
+                });
+            }
+        }
+    }
+
     let filtered_summary_lead = filter_global_lead_for_window(
         &scene.global_prompt.summary_lead,
         &expansion_map,
@@ -793,6 +840,28 @@ where
                         ),
                     });
                 }
+            }
+        }
+    }
+
+    // Warn if a staged <Subject N> in this Standard window is never referenced via @Handle
+    // in any overlapping prompt section (leaving its visual reference unbound in Detailed Description).
+    if !overlapping_sections.is_empty() && gen.task_mode == H3TaskMode::Standard {
+        for subj in &ordinals.subjects {
+            if subj.shot_indices.is_empty() {
+                advisories.push(H3CompileAdvisory {
+                    severity: H3AdvisorySeverity::Warning,
+                    code: "unbound_staged_subject".into(),
+                    message: format!(
+                        "@{} is staged in [{:.2}s..{:.2}s] as {} but never referenced via @{} in this window's promptSections. Write @{} directly inside detailedAction so MiniMax H3 anchors its visual identity.",
+                        subj.handle,
+                        geometry.selection_in_sec,
+                        geometry.selection_out_sec,
+                        subj.subject_tag,
+                        subj.handle,
+                        subj.handle
+                    ),
+                });
             }
         }
     }
@@ -1100,6 +1169,10 @@ fn build_prompt_channels(
     };
 
     // 4. Detailed Description
+    // Continuous bridged windows MUST anchor `[Shot 1] At 00:00.000` with a seamless continuation
+    // bridge rather than stamping `[Shot 1] At 00:00.917` on the mask boundary (which causes
+    // MiniMax H3 to execute a hard camera cut). Emit a new `[Shot k] At {ts}` marker ONLY when
+    // `sec.is_hard_cut()` is true (or on the first shot of an unbridged window).
     let mut detailed_blocks = Vec::new();
     let window_detailed_lead = filter_global_lead_for_window(
         &scene.global_prompt.detailed_lead,
@@ -1114,10 +1187,49 @@ fn build_prompt_channels(
             fallback_names,
         )));
     }
+    let first_is_hard_cut = sections.first().is_some_and(|s| s.is_hard_cut());
+    let is_continuous_bridge = geometry.trimmed_source_in_sec > 0.01 && !first_is_hard_cut;
+    let preceding_cue = if is_continuous_bridge {
+        scene
+            .prompt_sections
+            .iter()
+            .filter(|ps| {
+                ps.enabled
+                    && ps.timeline_start_sec + ps.duration_sec <= geometry.selection_in_sec + 0.25
+                    && ps.timeline_start_sec < geometry.selection_in_sec - 0.05
+            })
+            .max_by(|a, b| {
+                (a.timeline_start_sec + a.duration_sec)
+                    .partial_cmp(&(b.timeline_start_sec + b.duration_sec))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .and_then(|prev| {
+                let raw = if !prev.summary_beat.trim().is_empty() {
+                    prev.summary_beat.trim()
+                } else {
+                    prev.detailed_action.trim()
+                };
+                if raw.is_empty() {
+                    None
+                } else {
+                    let expanded = expand_handles_in_text(raw, expansion_map, fallback_names);
+                    let trimmed = expanded.trim().trim_end_matches('.').to_string();
+                    let clipped: String = trimmed.chars().take(160).collect();
+                    if clipped.is_empty() {
+                        None
+                    } else {
+                        Some(clipped)
+                    }
+                }
+            })
+    } else {
+        None
+    };
+
+    let mut current_shot_no = 0_usize;
+    let mut current_shot_text: Option<String> = None;
+
     for (idx, sec) in sections.iter().enumerate() {
-        let shot_no = idx + 1;
-        let rel_sec = (sec.timeline_start_sec - geometry.render_start_sec).max(0.0);
-        let ts = format_h3_timestamp(rel_sec);
         let mut parts = Vec::new();
         if !sec.camera_and_lighting.trim().is_empty() {
             parts.push(ensure_sentence(&expand_handles_in_text(
@@ -1133,18 +1245,62 @@ fn build_prompt_channels(
                 fallback_names,
             )));
         }
-        for vocal in &sec.vocal_events {
-            let line = format_vocal_event(vocal, &ordinals.subjects, expansion_map, fallback_names);
-            if !line.is_empty() {
-                parts.push(line);
+        // Avoid double-speaking vocal events when a long section spans across multiple windows:
+        // emit a section's dialogue only in the window that covers its start (or at t=0).
+        let emit_vocals = sec.timeline_start_sec >= geometry.selection_in_sec - 0.1
+            || geometry.selection_in_sec < 0.05;
+        if emit_vocals {
+            for vocal in &sec.vocal_events {
+                let line =
+                    format_vocal_event(vocal, &ordinals.subjects, expansion_map, fallback_names);
+                if !line.is_empty() {
+                    parts.push(line);
+                }
             }
         }
-        if !parts.is_empty() {
-            detailed_blocks.push(format!(
-                "[Shot {shot_no}] At {ts}, {}",
-                parts.join(" ")
-            ));
+        if parts.is_empty() {
+            continue;
         }
+        let body = parts.join(" ");
+        if idx == 0 {
+            current_shot_no = 1;
+            if is_continuous_bridge {
+                let bridge_prefix = match &preceding_cue {
+                    Some(cue) => format!(
+                        "Seamlessly continuing without a cut from the preceding unbroken shot ({cue}), the single continuous camera glides smoothly forward: "
+                    ),
+                    None => "Seamlessly continuing without a cut from the preceding unbroken shot, the single continuous camera glides smoothly forward: ".into(),
+                };
+                current_shot_text = Some(format!("[Shot 1] At 00:00.000, {bridge_prefix}{body}"));
+            } else {
+                let rel_sec = (sec.timeline_start_sec - geometry.render_start_sec).max(0.0);
+                let ts = format_h3_timestamp(rel_sec);
+                current_shot_text = Some(format!("[Shot 1] At {ts}, {body}"));
+            }
+        } else if sec.is_hard_cut() {
+            if let Some(prev_block) = current_shot_text.take() {
+                detailed_blocks.push(prev_block);
+            }
+            current_shot_no += 1;
+            let rel_sec = (sec.timeline_start_sec - geometry.render_start_sec).max(0.0);
+            let ts = format_h3_timestamp(rel_sec);
+            current_shot_text = Some(format!("[Shot {current_shot_no}] At {ts}, {body}"));
+        } else if let Some(existing) = current_shot_text.as_mut() {
+            existing.push_str(" As the unbroken shot continues smoothly without a cut, ");
+            existing.push_str(&body);
+        } else {
+            current_shot_no = 1;
+            let rel_sec = if is_continuous_bridge {
+                0.0
+            } else {
+                (sec.timeline_start_sec - geometry.render_start_sec).max(0.0)
+            };
+            let ts = format_h3_timestamp(rel_sec);
+            current_shot_text = Some(format!("[Shot 1] At {ts}, {body}"));
+        }
+    }
+    if let Some(last_block) = current_shot_text {
+        detailed_blocks.push(last_block);
     }
     if detailed_blocks.is_empty() {
         if task_mode == H3TaskMode::SoundtrackPass {
@@ -1573,6 +1729,7 @@ mod tests {
                     text: "Keep the change.".into(),
                 }],
                 swap_fields: None,
+                hard_cut: None,
                 enabled: true,
             }],
             video_lanes: Vec::new(),
@@ -1857,5 +2014,318 @@ mod tests {
         assert_eq!(fallback.resolved_loras.len(), 1);
         assert!(fallback.resolved_loras[0].file_name.contains("DMAD_4step"));
         assert!((fallback.resolved_loras[0].strength_model - 0.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bridged_continuation_anchors_at_zero_without_cut_and_respects_hard_cut() {
+        let (mut scene, project) = sample_scene_and_project();
+        scene.duration_sec = 16.0;
+        scene.prompt_sections.push(H3PromptSection {
+            id: "sec-2".into(),
+            label: "Beat 2".into(),
+            timeline_start_sec: 5.0,
+            duration_sec: 3.0,
+            summary_beat: "@Cowboy steps outside onto the porch".into(),
+            detailed_action: "@Cowboy pushes open the swinging doors".into(),
+            camera_and_lighting: "Camera glides steadily behind @Cowboy".into(),
+            soundscape_override: String::new(),
+            music_override: String::new(),
+            vocal_events: Vec::new(),
+            swap_fields: None,
+            hard_cut: None,
+            enabled: true,
+        });
+        scene.prompt_sections.push(H3PromptSection {
+            id: "sec-3".into(),
+            label: "Beat 3".into(),
+            timeline_start_sec: 8.0,
+            duration_sec: 3.0,
+            summary_beat: "@Cowboy looks down the dusty street".into(),
+            detailed_action: "@Cowboy scans the horizon".into(),
+            camera_and_lighting: "Orbiting slowly around @Cowboy".into(),
+            soundscape_override: String::new(),
+            music_override: String::new(),
+            vocal_events: Vec::new(),
+            swap_fields: None,
+            hard_cut: None,
+            enabled: true,
+        });
+        scene.window = H3WindowConfig {
+            in_sec: 5.0,
+            out_sec: 11.0,
+            ..Default::default()
+        };
+        let env = dummy_env();
+        let assets: HashMap<String, MovieReferenceAsset> = [
+            ("asset-pic-cowboy", "image", false),
+            ("asset-aud-cowboy", "audio", true),
+            ("asset-pic-bottle", "image", false),
+        ]
+        .into_iter()
+        .map(|(id, kind, has_audio)| {
+            (
+                id.to_string(),
+                MovieReferenceAsset {
+                    id: id.into(),
+                    name: format!("{id}.bin"),
+                    kind: kind.into(),
+                    mime_type: "application/octet-stream".into(),
+                    bytes: 1024,
+                    duration_seconds: 3.0,
+                    width: 1024,
+                    height: 1024,
+                    has_audio,
+                    path: format!("/tmp/{id}"),
+                    created_at: String::new(),
+                    generation: None,
+                },
+            )
+        })
+        .collect();
+
+        // Continuous bridged window [5..11]: auto-bridges exact 22f (token 7), anchors [Shot 1] At 00:00.000,
+        // and merges non-hard-cut Beat 2 + Beat 3 inside ONE unbroken [Shot 1] with zero [Shot 2]!
+        let bridged = compile_h3_window(
+            &project,
+            &scene,
+            None,
+            None,
+            &env,
+            false,
+            |aid| assets.get(aid).cloned().ok_or_else(|| StudioError::NotFound(aid.into())),
+        )
+        .unwrap();
+        assert_eq!(bridged.geometry.mask_start_frame, H3_BRIDGE_PRE_FRAMES);
+        assert_eq!(bridged.geometry.video_mask_token_lo, 7);
+        assert!(
+            bridged
+                .channels
+                .detailed_description
+                .contains("[Shot 1] At 00:00.000, Seamlessly continuing without a cut"),
+            "bridged window must anchor [Shot 1] At 00:00.000, got:\n{}",
+            bridged.channels.detailed_description
+        );
+        assert!(!bridged.channels.detailed_description.contains("At 00:00.917"));
+        assert!(!bridged.channels.detailed_description.contains("[Shot 2]"));
+
+        // Explicit hard_cut: true on Beat 2 skips auto-bridge cleanly and starts fresh at mask_start_frame = 0.
+        scene.prompt_sections[1].hard_cut = Some(true);
+        scene.prompt_sections[2].hard_cut = Some(true);
+        let cut = compile_h3_window(
+            &project,
+            &scene,
+            None,
+            None,
+            &env,
+            false,
+            |aid| assets.get(aid).cloned().ok_or_else(|| StudioError::NotFound(aid.into())),
+        )
+        .unwrap();
+        assert_eq!(cut.geometry.mask_start_frame, 0);
+        assert!(cut.channels.detailed_description.contains("[Shot 1] At 00:00.000,"));
+        assert!(cut.channels.detailed_description.contains("[Shot 2] At 00:03.000,"));
+    }
+
+    #[test]
+    fn standard_mode_isolates_a2_score_and_emits_global_unbound_and_location_advisories() {
+        let (mut scene, mut project) = sample_scene_and_project();
+        // Add an A2 score clip and verify Standard mode ignores it while KeepExistingAudio sees it.
+        scene.audio_lanes.push(kestrel_app_core::H3AudioLane {
+            id: "aud-lane-2".into(),
+            name: "A2 (Score)".into(),
+            muted: false,
+            solo: false,
+            locked: false,
+            clips: vec![kestrel_app_core::H3AudioClip {
+                id: "score-1".into(),
+                source_kind: kestrel_app_core::H3ClipSourceKind::ReferenceAsset,
+                source_id: "asset-aud-cowboy".into(),
+                label: "BGM".into(),
+                timeline_start_sec: 0.0,
+                duration_sec: 15.0,
+                source_in_sec: 0.0,
+                source_duration_sec: 15.0,
+                gain: 0.4,
+                fade_in_sec: 0.0,
+                fade_out_sec: 0.0,
+                enabled: true,
+            }],
+        });
+        assert!(!scene_has_audio_in_span_for_mode(&scene, 0.0, 5.0, H3TaskMode::Standard));
+        assert!(scene_has_audio_in_span_for_mode(
+            &scene,
+            0.0,
+            5.0,
+            H3TaskMode::KeepExistingAudio
+        ));
+
+        // Populate @Cowboy + @SonderBottle, plus a Location entity with FullyPreserved and a
+        // time-bounded @WaverGuest staged only at [10..15].
+        project.entities.push(kestrel_app_core::H3ReferenceEntity {
+            id: "ent-cowboy".into(),
+            handle: "Cowboy".into(),
+            display_name: "The Drifter".into(),
+            kind: kestrel_app_core::H3EntityKind::Character,
+            subject_description: "Weathered cowboy in leather coat.".into(),
+            retention_level: H3RetentionLevel::FullyPreserved,
+            default_visual_intent: kestrel_app_core::H3VisualIntent::Preserve,
+            default_audio_intent: kestrel_app_core::H3AudioIntent::VoiceIdentity,
+            members: vec![kestrel_app_core::H3ReferenceMember {
+                id: "mem-cowboy".into(),
+                asset_id: "asset-pic-cowboy".into(),
+                label: "Portrait".into(),
+                population: H3ReferencePopulation::Pictures,
+                role: H3ReferenceRole::Subject,
+                crop: None,
+                source_start_sec: 0.0,
+                source_end_sec: 0.0,
+                use_embedded_audio: false,
+                description_override: String::new(),
+            }],
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        project.entities.push(kestrel_app_core::H3ReferenceEntity {
+            id: "ent-bottle".into(),
+            handle: "SonderBottle".into(),
+            display_name: "Amber Bottle".into(),
+            kind: kestrel_app_core::H3EntityKind::Prop,
+            subject_description: "Amber whiskey bottle.".into(),
+            retention_level: H3RetentionLevel::FullyPreserved,
+            default_visual_intent: kestrel_app_core::H3VisualIntent::Preserve,
+            default_audio_intent: kestrel_app_core::H3AudioIntent::IgnoreEmbedded,
+            members: vec![kestrel_app_core::H3ReferenceMember {
+                id: "mem-bottle".into(),
+                asset_id: "asset-pic-bottle".into(),
+                label: "Bottle".into(),
+                population: H3ReferencePopulation::Pictures,
+                role: H3ReferenceRole::General,
+                crop: None,
+                source_start_sec: 0.0,
+                source_end_sec: 0.0,
+                use_embedded_audio: false,
+                description_override: String::new(),
+            }],
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        project.entities.push(kestrel_app_core::H3ReferenceEntity {
+            id: "ent-town".into(),
+            handle: "TownSquare".into(),
+            display_name: "Town Square".into(),
+            kind: kestrel_app_core::H3EntityKind::Location,
+            subject_description: "Dusty desert plaza.".into(),
+            retention_level: H3RetentionLevel::FullyPreserved,
+            default_visual_intent: kestrel_app_core::H3VisualIntent::Context,
+            default_audio_intent: kestrel_app_core::H3AudioIntent::IgnoreEmbedded,
+            members: vec![kestrel_app_core::H3ReferenceMember {
+                id: "mem-town".into(),
+                asset_id: "asset-pic-town".into(),
+                label: "Plaza".into(),
+                population: H3ReferencePopulation::Pictures,
+                role: H3ReferenceRole::Scene,
+                crop: None,
+                source_start_sec: 0.0,
+                source_end_sec: 0.0,
+                use_embedded_audio: false,
+                description_override: String::new(),
+            }],
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        project.entities.push(kestrel_app_core::H3ReferenceEntity {
+            id: "ent-guest".into(),
+            handle: "WaverGuest".into(),
+            display_name: "Station Waver".into(),
+            kind: kestrel_app_core::H3EntityKind::Character,
+            subject_description: "Waving bystander.".into(),
+            retention_level: H3RetentionLevel::FullyPreserved,
+            default_visual_intent: kestrel_app_core::H3VisualIntent::Preserve,
+            default_audio_intent: kestrel_app_core::H3AudioIntent::VoiceIdentity,
+            members: vec![kestrel_app_core::H3ReferenceMember {
+                id: "mem-guest".into(),
+                asset_id: "asset-pic-cowboy".into(),
+                label: "Guest".into(),
+                population: H3ReferencePopulation::Pictures,
+                role: H3ReferenceRole::Subject,
+                crop: None,
+                source_start_sec: 0.0,
+                source_end_sec: 0.0,
+                use_embedded_audio: false,
+                description_override: String::new(),
+            }],
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        scene.reference_lanes[0]
+            .items
+            .push(kestrel_app_core::H3StagedReferenceItem {
+                id: "stage-town".into(),
+                entity_id: Some("ent-town".into()),
+                member_id: None,
+                asset_id: None,
+                label: "@TownSquare".into(),
+                role_override: None,
+                retention_override: None,
+                description_override: String::new(),
+                timeline_start_sec: 0.0,
+                duration_sec: 5.0,
+                use_visual: true,
+                use_audio: false,
+                enabled: true,
+            });
+        scene.reference_lanes[0]
+            .items
+            .push(kestrel_app_core::H3StagedReferenceItem {
+                id: "stage-guest".into(),
+                entity_id: Some("ent-guest".into()),
+                member_id: None,
+                asset_id: None,
+                label: "@WaverGuest".into(),
+                role_override: None,
+                retention_override: None,
+                description_override: String::new(),
+                timeline_start_sec: 10.0,
+                duration_sec: 5.0,
+                use_visual: true,
+                use_audio: false,
+                enabled: true,
+            });
+        // Put @WaverGuest in globalPrompt and drop @Cowboy from section prose
+        scene.global_prompt.detailed_lead = "Features @WaverGuest waving later.".into();
+        scene.prompt_sections[0].summary_beat = "Quiet saloon table".into();
+        scene.prompt_sections[0].detailed_action = "Dust drifts across @SonderBottle".into();
+        scene.prompt_sections[0].vocal_events.clear();
+
+        let env = dummy_env();
+        let compiled = compile_h3_window(
+            &project,
+            &scene,
+            None,
+            None,
+            &env,
+            false,
+            |aid| {
+                Ok(MovieReferenceAsset {
+                    id: aid.into(),
+                    name: format!("{aid}.png"),
+                    kind: if aid.contains("aud") { "audio" } else { "image" }.into(),
+                    mime_type: "application/octet-stream".into(),
+                    bytes: 1024,
+                    duration_seconds: 3.0,
+                    width: 1024,
+                    height: 1024,
+                    has_audio: aid.contains("aud"),
+                    path: format!("/tmp/{aid}"),
+                    created_at: String::new(),
+                    generation: None,
+                })
+            },
+        )
+        .unwrap();
+        let codes: Vec<&str> = compiled.advisories.iter().map(|a| a.code.as_str()).collect();
+        assert!(codes.contains(&"location_fully_preserved"), "codes: {codes:?}");
+        assert!(codes.contains(&"out_of_window_global_handle"), "codes: {codes:?}");
+        assert!(codes.contains(&"unbound_staged_subject"), "codes: {codes:?}");
     }
 }

@@ -8,7 +8,7 @@ use super::{
     h3_digest::build_production_digest,
     h3_geometry::{
         calculate_take_placement, default_scene_dimensions, validate_canvas_dimensions,
-        validate_normalized_crop, H3_FPS,
+        validate_normalized_crop, H3_BRIDGE_PRE_SEC, H3_FPS,
     },
     h3_graph::{build_h3_comfy_graph, H3ComfyGraphBuild, H3InstalledModelNames},
     h3_media::{
@@ -523,6 +523,7 @@ pub(super) fn migrate_legacy_project_in_memory(project_dir: &Path, project: &mut
                 music_override: String::new(),
                 vocal_events: Vec::new(),
                 swap_fields: None,
+                hard_cut: None,
                 enabled: true,
             });
             cursor_sec += dur;
@@ -1454,7 +1455,7 @@ impl MovieStudio {
         let mut project = self.get(&request.project_id)?;
         project.settings.comfy_root = comfy_root.to_string();
 
-        let requested_windows: Vec<H3QueuedWindowSpec> = if request.windows.is_empty() {
+        let mut requested_windows: Vec<H3QueuedWindowSpec> = if request.windows.is_empty() {
             let sid = resolve_target_scene_id(&project, "")?;
             let scene = project
                 .scenes
@@ -1475,6 +1476,78 @@ impl MovieStudio {
         } else {
             request.windows
         };
+
+        // Transitive downstream re-bridging: when redoing an earlier/middle window with
+        // `cascadeDownstream: true`, automatically append consecutive downstream covered V1 spans
+        // (stopping before any `hardCut: true` beat) so every subsequent bridged window re-bridges
+        // cleanly against the updated lead-in frames in the same ComfyUI session.
+        if request.cascade_downstream == Some(true) && !requested_windows.is_empty() {
+            if let Some(last_spec) = requested_windows.last().cloned() {
+                if let Ok(target_sid) = resolve_target_scene_id(&project, &last_spec.scene_id) {
+                    if let Some(scene) = project.scenes.iter().find(|s| s.id == target_sid) {
+                        let last_win = last_spec
+                            .window_override
+                            .as_ref()
+                            .unwrap_or(&scene.window);
+                        let mut cursor = last_win.out_sec;
+                        let mut v1_clips: Vec<&H3VideoClip> = scene
+                            .video_lanes
+                            .iter()
+                            .filter(|l| !l.muted)
+                            .flat_map(|l| l.clips.iter())
+                            .filter(|c| c.enabled && c.duration_sec > 0.2)
+                            .collect();
+                        v1_clips.sort_by(|a, b| {
+                            a.timeline_start_sec
+                                .partial_cmp(&b.timeline_start_sec)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        for clip in v1_clips {
+                            if requested_windows.len() >= MAX_QUEUED_WINDOWS_PER_CALL {
+                                break;
+                            }
+                            if clip.timeline_start_sec + clip.duration_sec <= cursor + 0.05 {
+                                continue;
+                            }
+                            if (clip.timeline_start_sec - cursor).abs() > 0.25 {
+                                break;
+                            }
+                            let clip_starts_hard_cut = scene.prompt_sections.iter().any(|ps| {
+                                ps.enabled
+                                    && ps.is_hard_cut()
+                                    && (ps.timeline_start_sec - clip.timeline_start_sec).abs()
+                                        < 0.25
+                            });
+                            if clip_starts_hard_cut {
+                                break;
+                            }
+                            let c_in = clip.timeline_start_sec;
+                            let c_out = clip.timeline_start_sec + clip.duration_sec;
+                            let mut win = scene.window.clone();
+                            win.in_sec = c_in;
+                            win.out_sec = c_out;
+                            win.pre_context_sec = if c_in >= 0.5 && scene.kind == H3SceneKind::Standard {
+                                H3_BRIDGE_PRE_SEC.min(c_in)
+                            } else {
+                                0.0
+                            };
+                            let lbl = if clip.label.trim().is_empty() {
+                                format!("Cascade {:.1}s–{:.1}s", c_in, c_out)
+                            } else {
+                                format!("{} (cascade)", clip.label.trim())
+                            };
+                            requested_windows.push(H3QueuedWindowSpec {
+                                scene_id: target_sid.clone(),
+                                label: lbl,
+                                window_override: Some(win),
+                                generation_override: last_spec.generation_override.clone(),
+                            });
+                            cursor = c_out;
+                        }
+                    }
+                }
+            }
+        }
 
         if requested_windows.len() > MAX_QUEUED_WINDOWS_PER_CALL {
             return Err(StudioError::Invalid(format!(
@@ -1508,10 +1581,17 @@ impl MovieStudio {
             normalize_preset_generation(&mut base_gen, advanced);
 
             // When queueing sequential windows in one batch (or after an existing V1 clip) and
-            // pre_context_sec was omitted (0.0), automatically bridge 23 frames (~0.958s, exact
-            // H3 Video VAE latent token 8 edge) so multi-window continuous takes stay seamless.
+            // pre_context_sec was omitted (0.0), automatically bridge 22 frames (~0.917s, exact
+            // ComfyUI H3 Video VAE latent token 7 edge) so multi-window continuous takes stay
+            // seamless. Skip auto-bridge if the beat starting at `in_sec` explicitly sets `hardCut`.
+            let starts_with_hard_cut = scene.prompt_sections.iter().any(|ps| {
+                ps.enabled
+                    && ps.is_hard_cut()
+                    && (ps.timeline_start_sec - win_cfg.in_sec).abs() < 0.25
+            });
             if win_cfg.in_sec >= 0.5
                 && win_cfg.pre_context_sec == 0.0
+                && !starts_with_hard_cut
                 && base_gen.task_mode == H3TaskMode::Standard
                 && scene.kind != H3SceneKind::Soundtrack
                 && !scene
@@ -1530,7 +1610,7 @@ impl MovieStudio {
                 if prev_in_batch || prev_on_v1 {
                     let sel_dur = (win_cfg.out_sec - win_cfg.in_sec).max(0.2);
                     if sel_dur + 1.0 <= 14.8 {
-                        win_cfg.pre_context_sec = (23.0_f64 / 24.0_f64).min(win_cfg.in_sec);
+                        win_cfg.pre_context_sec = H3_BRIDGE_PRE_SEC.min(win_cfg.in_sec);
                     }
                 }
             }
@@ -3040,24 +3120,28 @@ fn build_uncovered_window_specs(scene: &H3Scene) -> Vec<H3QueuedWindowSpec> {
         }
         let sec_start = sec.timeline_start_sec.max(0.0);
         let sec_end = sec_start + sec.duration_sec.max(0.5);
-        // Split any overly long prompt section (> 10s) into <= 6s windows so H3 stays in its sweet spot.
+        // Split any overly long prompt section (> 8.2s) into <= 6s windows so H3 stays in its sweet spot.
         let mut cur = sec_start;
         let mut part = 1usize;
         while cur + 0.25 < sec_end && specs.len() < MAX_QUEUED_WINDOWS_PER_CALL {
             let rem = sec_end - cur;
-            let win_dur = if rem > 10.0 { 6.0 } else { rem };
+            let win_dur = if rem > 8.2 { 6.0 } else { rem };
             let out = (cur + win_dur).min(sec_end);
             let mut win = scene.window.clone();
             win.in_sec = cur;
             win.out_sec = out;
-            win.pre_context_sec = if cur >= 0.5 && scene.kind == H3SceneKind::Standard {
-                (23.0_f64 / 24.0_f64).min(cur)
+            let is_explicit_cut_start = part == 1 && sec.is_hard_cut();
+            win.pre_context_sec = if cur >= 0.5
+                && !is_explicit_cut_start
+                && scene.kind == H3SceneKind::Standard
+            {
+                H3_BRIDGE_PRE_SEC.min(cur)
             } else {
                 0.0
             };
             let base_label = if sec.label.trim().is_empty() {
                 format!("Shot {:.1}s–{:.1}s", cur, out)
-            } else if rem > 10.0 || part > 1 {
+            } else if rem > 8.2 || part > 1 {
                 format!("{} (Part {part})", sec.label.trim())
             } else {
                 sec.label.trim().to_string()
@@ -3731,6 +3815,7 @@ mod tests {
                         music_override: String::new(),
                         vocal_events: Vec::new(),
                         swap_fields: None,
+                        hard_cut: None,
                         enabled: true,
                     },
                     global_prompt: None,
@@ -3787,6 +3872,7 @@ mod tests {
                     project_id: project.id.clone(),
                     windows: Vec::new(),
                     expand_quality_ladder: true,
+                    cascade_downstream: None,
                 },
                 &comfy_str,
                 false,
@@ -4067,5 +4153,182 @@ mod tests {
         assert_eq!(saved.scenes[0].window.in_sec, 4.0);
         assert_eq!(saved.scenes[0].window.out_sec, 9.0);
         assert_eq!(saved.scenes[0].generation.cfg, 1.5);
+    }
+
+    #[tokio::test]
+    async fn cascade_downstream_queues_consecutive_v1_windows_and_stops_at_hard_cut() {
+        let root = tempdir().unwrap();
+        let comfy = tempdir().unwrap();
+        for rel in [
+            "models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+            "models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            "models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "models/vae/minimax_h3_video_vae_fp16.safetensors",
+            "models/vae/minimax_h3_audio_vae_fp32.safetensors",
+        ] {
+            let p = comfy.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"stub").unwrap();
+        }
+        let comfy_str = comfy.path().to_string_lossy().into_owned();
+        let studio = MovieStudio::new(root.path()).unwrap();
+        let mut project = studio
+            .create_h3_project(
+                CreateMovieH3ProjectRequest {
+                    title: "Cascade Test".into(),
+                    story_markdown: "Three-station mountain tram journey.".into(),
+                    width: Some(768),
+                    height: Some(448),
+                    duration_sec: Some(18.0),
+                },
+                &comfy_str,
+                false,
+                None,
+            )
+            .unwrap();
+        let scene_id = project.active_scene_id.clone();
+
+        // Populate 3 sections: [0..5] continuous, [5..11] continuous, [11..16] explicit hard_cut!
+        {
+            let sc = &mut project.scenes[0];
+            sc.prompt_sections = vec![
+                H3PromptSection {
+                    id: "s1".into(),
+                    label: "Beat 1".into(),
+                    timeline_start_sec: 0.0,
+                    duration_sec: 5.0,
+                    summary_beat: "Tram climbs".into(),
+                    detailed_action: "Tram glides past valley".into(),
+                    camera_and_lighting: "Trailing camera".into(),
+                    soundscape_override: String::new(),
+                    music_override: String::new(),
+                    vocal_events: Vec::new(),
+                    swap_fields: None,
+                    hard_cut: None,
+                    enabled: true,
+                },
+                H3PromptSection {
+                    id: "s2".into(),
+                    label: "Beat 2".into(),
+                    timeline_start_sec: 5.0,
+                    duration_sec: 6.0,
+                    summary_beat: "Station 1".into(),
+                    detailed_action: "Tram glides through Station 1".into(),
+                    camera_and_lighting: "Orbiting slowly".into(),
+                    soundscape_override: String::new(),
+                    music_override: String::new(),
+                    vocal_events: Vec::new(),
+                    swap_fields: None,
+                    hard_cut: None,
+                    enabled: true,
+                },
+                H3PromptSection {
+                    id: "s3".into(),
+                    label: "Beat 3 Cut".into(),
+                    timeline_start_sec: 11.0,
+                    duration_sec: 5.0,
+                    summary_beat: "Cut to summit".into(),
+                    detailed_action: "Hard cut to summit clock".into(),
+                    camera_and_lighting: "Static wide".into(),
+                    soundscape_override: String::new(),
+                    music_override: String::new(),
+                    vocal_events: Vec::new(),
+                    swap_fields: None,
+                    hard_cut: Some(true),
+                    enabled: true,
+                },
+            ];
+            // Check build_uncovered_window_specs respects 22f bridge + hard_cut!
+            let auto_specs = build_uncovered_window_specs(sc);
+            assert_eq!(auto_specs.len(), 3);
+            assert_eq!(auto_specs[0].window_override.as_ref().unwrap().pre_context_sec, 0.0);
+            assert!(
+                (auto_specs[1].window_override.as_ref().unwrap().pre_context_sec - H3_BRIDGE_PRE_SEC)
+                    .abs()
+                    < 1e-6
+            );
+            assert_eq!(auto_specs[2].window_override.as_ref().unwrap().pre_context_sec, 0.0);
+
+            // Simulate all 3 clips already placed on V1
+            sc.video_lanes[0].clips = vec![
+                H3VideoClip {
+                    id: "c1".into(),
+                    source_kind: H3ClipSourceKind::Take,
+                    source_id: "j1".into(),
+                    label: "Beat 1".into(),
+                    timeline_start_sec: 0.0,
+                    duration_sec: 5.0,
+                    source_in_sec: 0.0,
+                    source_duration_sec: 5.0,
+                    opacity: 1.0,
+                    audio_gain: 1.0,
+                    include_embedded_audio: true,
+                    enabled: true,
+                },
+                H3VideoClip {
+                    id: "c2".into(),
+                    source_kind: H3ClipSourceKind::Take,
+                    source_id: "j2".into(),
+                    label: "Beat 2".into(),
+                    timeline_start_sec: 5.0,
+                    duration_sec: 6.0,
+                    source_in_sec: H3_BRIDGE_PRE_SEC,
+                    source_duration_sec: 7.0,
+                    opacity: 1.0,
+                    audio_gain: 1.0,
+                    include_embedded_audio: true,
+                    enabled: true,
+                },
+                H3VideoClip {
+                    id: "c3".into(),
+                    source_kind: H3ClipSourceKind::Take,
+                    source_id: "j3".into(),
+                    label: "Beat 3 Cut".into(),
+                    timeline_start_sec: 11.0,
+                    duration_sec: 5.0,
+                    source_in_sec: 0.0,
+                    source_duration_sec: 5.0,
+                    opacity: 1.0,
+                    audio_gain: 1.0,
+                    include_embedded_audio: true,
+                    enabled: true,
+                },
+            ];
+        }
+        studio.persist_emit(&mut project, None).unwrap();
+
+        // Redoing Beat 1 [0..5] with cascade_downstream: Some(true) MUST append Beat 2 [5..11]
+        // (with 22f pre-context) and STOP before Beat 3 [11..16] (hard_cut = true)!
+        let receipt = studio
+            .prepare_h3_generation(
+                H3StartGenerationRequest {
+                    project_id: project.id.clone(),
+                    windows: vec![H3QueuedWindowSpec {
+                        scene_id: scene_id.clone(),
+                        label: "Redo Beat 1".into(),
+                        window_override: Some(H3WindowConfig {
+                            in_sec: 0.0,
+                            out_sec: 5.0,
+                            ..Default::default()
+                        }),
+                        generation_override: None,
+                    }],
+                    expand_quality_ladder: false,
+                    cascade_downstream: Some(true),
+                },
+                &comfy.path().to_string_lossy(),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.queued_count, 2);
+        let reloaded = studio.get(&project.id).unwrap();
+        assert_eq!(reloaded.render_jobs.len(), 2);
+        assert_eq!(reloaded.render_jobs[0].geometry.selection_in_sec, 0.0);
+        assert_eq!(reloaded.render_jobs[0].geometry.selection_out_sec, 5.0);
+        assert_eq!(reloaded.render_jobs[1].geometry.selection_in_sec, 5.0);
+        assert_eq!(reloaded.render_jobs[1].geometry.selection_out_sec, 11.0);
+        assert_eq!(reloaded.render_jobs[1].geometry.mask_start_frame, 22);
     }
 }
